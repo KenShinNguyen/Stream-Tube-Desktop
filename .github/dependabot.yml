@@ -1,0 +1,19 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # compatible updates arrive together; vendor/ holds patched crates, so a GPUI
+  # update needs vendor/gpui-pre-windows/PATCHES.md checked by hand
+  - package-ecosystem: cargo
+    directories: ["/", "/mobile/android"]
+    schedule:
+      interval: monthly
+    groups:
+      cargo-compatible:
+        update-types: [minor, patch]
