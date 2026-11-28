@@ -6,7 +6,7 @@ on the approach before you spend time on it.
 
 ## Building
 
-See [Building](README.md#building) in the README. In short: Rust 1.85 or newer,
+See [Building](README.md#building) in the README. In short: Rust 1.91 or newer,
 `libmpv-2.dll` in `third_party/mpv/` on Windows (or libmpv from your package
 manager on Linux), then:
 

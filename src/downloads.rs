@@ -195,19 +195,17 @@ pub(crate) fn start_with_track(video: VideoItem, format: Option<String>, track: 
                 f(j);
             }
         };
-        // at most 3 downloads at a time; the rest wait their turn
+        // at most a few downloads at a time; the rest wait their turn
         loop {
             if cancel.load(Ordering::SeqCst) {
                 update(&|j| j.status = JobStatus::Cancelled);
                 return;
             }
-            let running = jobs2.lock().iter().filter(|j| j.status == JobStatus::Running).count();
-            if running < 3 {
+            if claim_slot(&jobs2, jid) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(400));
         }
-        update(&|j| j.status = JobStatus::Running);
         let res = run_job(&job, track.as_ref(), &cancel, &|p, detail| {
             update(&|j| {
                 j.progress = p;
@@ -231,6 +229,21 @@ pub(crate) fn start_with_track(video: VideoItem, format: Option<String>, track: 
         }
     });
     ensure_ticking(cx);
+}
+
+const MAX_RUNNING: usize = 3;
+
+/// Marks job `id` as running if a slot is free. Counting and marking happen under
+/// one lock, so jobs queued together can't all take the same free slot.
+fn claim_slot(jobs: &Mutex<Vec<Job>>, id: u64) -> bool {
+    let mut jobs = jobs.lock();
+    if jobs.iter().filter(|j| j.status == JobStatus::Running).count() >= MAX_RUNNING {
+        return false;
+    }
+    if let Some(job) = jobs.iter_mut().find(|j| j.id == id) {
+        job.status = JobStatus::Running;
+    }
+    true
 }
 
 fn ensure_ticking(cx: &mut App) {
@@ -414,6 +427,9 @@ fn ytdlp_run(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, s: &store::
             cmd.args(["--sponsorblock-mark", "all"]);
         }
         hide_window(&mut cmd);
+        // its own process group, so cancelling also reaches the processes it starts
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let mut child = cmd.spawn()?;
         progress(0.0, translate("Getting video info…"));
         let stdout = child.stdout.take().unwrap();
@@ -427,11 +443,25 @@ fn ytdlp_run(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, s: &store::
         let mut final_path = String::new();
         // video and audio arrive one after the other: weight them 90 / 10
         let (mut phase, mut last_pct) = (0u32, 0.0f32);
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        // read on another thread, so Cancel works while yt-dlp prints nothing
+        let (send, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        loop {
             if cancel.load(Ordering::SeqCst) {
-                let _ = child.kill();
+                kill_tree(&mut child);
                 anyhow::bail!("cancelled");
             }
+            let line = match lines.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(line) => line,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             if let Some(rest) = line.strip_prefix("[dl]") {
                 let mut parts = rest.trim().split('|');
                 let pct = parts.next().and_then(|p| p.trim().trim_end_matches('%').parse::<f32>().ok()).unwrap_or(0.0);
@@ -462,6 +492,29 @@ fn ytdlp_run(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, s: &store::
     }
 }
 
+/// Stops yt-dlp together with what it started (the standalone build runs itself as
+/// a child process, and FFmpeg joins the streams), then reaps it.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // a negative id means the whole process group
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(Stdio::null()).stderr(Stdio::null());
+        hide_window(&mut c);
+        let _ = c.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Without yt-dlp: progressive (muxed) stream or audio-only stream.
 fn native_download(job: &Job, dir: &std::path::Path, name: Option<&str>, cancel: &AtomicBool, progress: &dyn Fn(f32, &str)) -> anyhow::Result<String> {
     let info = streams::get_streams(&job.video.id)?;
@@ -474,13 +527,31 @@ fn native_download(job: &Job, dir: &std::path::Path, name: Option<&str>, cancel:
     };
     let stem = name.map(str::to_string).unwrap_or_else(|| format!("{} [{}]", sanitize(&info.title), job.video.id));
     let path = dir.join(format!("{stem}.{ext}"));
-    let mut f = std::fs::File::create(&path)?;
-    crate::api::http::download_to(&fmt.url, &mut f, |done, total| {
-        let p = total.map(|t| done as f32 / t as f32).unwrap_or(0.0);
-        progress(p, &format!("{:.1} MB", done as f64 / 1e6));
-        !cancel.load(Ordering::SeqCst)
-    })?;
+    save_stream(&fmt.url, &path, cancel, progress)?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Downloads to `<path>.part` and renames it once complete: a cancelled or failed
+/// download leaves no half file behind, and an earlier file at `path` stays whole.
+fn save_stream(url: &str, path: &std::path::Path, cancel: &AtomicBool, progress: &dyn Fn(f32, &str)) -> anyhow::Result<()> {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let part = std::path::PathBuf::from(part);
+    let result = (|| -> anyhow::Result<()> {
+        let mut f = std::fs::File::create(&part)?;
+        crate::api::http::download_to(url, &mut f, |done, total| {
+            let p = total.map(|t| done as f32 / t as f32).unwrap_or(0.0);
+            progress(p, &format!("{:.1} MB", done as f64 / 1e6));
+            !cancel.load(Ordering::SeqCst)
+        })?;
+        drop(f); // Windows won't rename an open file
+        std::fs::rename(&part, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
 }
 
 pub fn cancel(id: u64, cx: &mut App) {
@@ -1081,5 +1152,127 @@ mod name_tests {
         assert_eq!(super::custom_name(&v, "  "), None);
         assert_eq!(super::custom_name(&v, "{channel} - {title} ({id})").as_deref(), Some("Chan - A_B_ test_ (e_04ZrNroTo)"));
         assert_eq!(super::custom_name(&v, "{title}...").as_deref(), Some("A_B_ test_"));
+    }
+}
+
+#[cfg(test)]
+mod job_tests {
+    // not `super::*`: that brings in GPUI's `test` attribute
+    use super::{Job, JobStatus, MAX_RUNNING, claim_slot, save_stream};
+    use crate::api::types::VideoItem;
+    use crate::store;
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    fn job(id: u64) -> Job {
+        Job { id, video: VideoItem::default(), format: "single".into(), status: JobStatus::Queued, progress: 0.0, detail: String::new(), cancel: Arc::new(AtomicBool::new(false)) }
+    }
+
+    #[test]
+    fn jobs_started_together_respect_the_limit() {
+        for _ in 0..50 {
+            let jobs = Mutex::new((0..20).map(job).collect::<Vec<_>>());
+            let gate = std::sync::Barrier::new(20);
+            let claimed = std::thread::scope(|s| {
+                let workers: Vec<_> = (0..20).map(|id| {
+                    let (jobs, gate) = (&jobs, &gate);
+                    s.spawn(move || {
+                        gate.wait();
+                        claim_slot(jobs, id)
+                    })
+                }).collect();
+                workers.into_iter().map(|w| w.join().unwrap()).filter(|c| *c).count()
+            });
+            assert_eq!(claimed, MAX_RUNNING);
+            assert_eq!(jobs.lock().iter().filter(|j| j.status == JobStatus::Running).count(), MAX_RUNNING);
+        }
+    }
+
+    /// Answers one request with `body` while announcing `length` bytes.
+    fn serve(length: usize, body: &'static [u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/video", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(body);
+        });
+        url
+    }
+
+    #[test]
+    fn only_complete_downloads_replace_the_file() {
+        let dir = store::data_dir().join("save-stream");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clip [abc].mp4");
+        let part = dir.join("clip [abc].mp4.part");
+        std::fs::write(&path, b"earlier").unwrap();
+        let go = AtomicBool::new(false);
+
+        // the connection drops halfway
+        assert!(save_stream(&serve(100, b"half"), &path, &go, &|_, _| {}).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"earlier");
+        assert!(!part.exists());
+
+        // cancelled
+        let stop = AtomicBool::new(true);
+        assert!(save_stream(&serve(4, b"data"), &path, &stop, &|_, _| {}).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"earlier");
+        assert!(!part.exists());
+
+        // complete
+        save_stream(&serve(4, b"data"), &path, &go, &|_, _| {}).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"data");
+        assert!(!part.exists());
+    }
+
+    /// A stand-in for yt-dlp that starts a child of its own and then says nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancel_stops_a_silent_downloader_and_its_children() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        use super::ytdlp_run;
+        let dir = store::data_dir().join("fake-ytdlp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("yt-dlp");
+        let pid_file = dir.join("child.pid");
+        let _ = std::fs::remove_file(&pid_file);
+        std::fs::write(&bin, format!("#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n", pid_file.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (stop, seen) = (cancel.clone(), pid_file.clone());
+        let canceller = std::thread::spawn(move || {
+            let started = Instant::now();
+            while std::fs::read_to_string(&seen).map_or(true, |s| !s.ends_with('\n')) && started.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let result = ytdlp_run(bin.to_str().unwrap(), &dir, "https://example.invalid/", "b", &store::Settings::default(), &[], None, None, &cancel, &|_, _| {});
+        canceller.join().unwrap();
+        assert_eq!(result.unwrap_err().to_string(), "cancelled");
+        assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+
+        let child: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        // dead, or a zombie waiting for init to collect it
+        let running = || std::fs::read_to_string(format!("/proc/{child}/stat")).is_ok_and(|s| !s.contains(") Z "));
+        for _ in 0..100 {
+            if !running() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!running(), "the downloader's child is still running");
     }
 }

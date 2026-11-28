@@ -1,0 +1,36 @@
+name: Dependency audit
+
+# Fails when a crate in Cargo.lock has a known vulnerability or was yanked.
+# Runs weekly too, because advisories appear without any change to this repository.
+
+on:
+  push:
+    branches: [main]
+    paths: ["Cargo.toml", "Cargo.lock", "mobile/android/Cargo.*", "deny.toml", ".github/workflows/audit.yml"]
+  pull_request:
+    paths: ["Cargo.toml", "Cargo.lock", "mobile/android/Cargo.*", "deny.toml", ".github/workflows/audit.yml"]
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest: [Cargo.toml, mobile/android/Cargo.toml]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # cargo-deny reads deny.toml from the repository root for both manifests
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: ${{ matrix.manifest }}
+          command: check advisories
+          arguments: --all-features
+          # the action's image ships Rust 1.85, older than this project needs
+          rust-version: stable
