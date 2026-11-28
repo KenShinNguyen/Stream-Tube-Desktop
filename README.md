@@ -234,7 +234,7 @@ the installer's SHA-256 before running it.
 
 You need:
 
-- **Rust 1.85 or newer** (the crate uses the 2024 edition). Get it from [rustup.rs](https://rustup.rs).
+- **Rust 1.91 or newer** (needed by some dependencies). Get it from [rustup.rs](https://rustup.rs).
 - **libmpv** — download a `mpv-dev-x86_64` archive from
   [shinchiro's mpv builds](https://github.com/shinchiro/mpv-winbuild-cmake/releases)
   and put `libmpv-2.dll` in `third_party/mpv/`. It isn't in the repo because it's over 100 MB.

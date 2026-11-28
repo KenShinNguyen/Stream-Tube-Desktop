@@ -2,6 +2,8 @@
 name = "streamtube"
 version = "1.0.2"
 edition = "2024"
+# the newest minimum any locked dependency declares (notify-types)
+rust-version = "1.91"
 description = "A YouTube desktop client in Rust + GPUI with SponsorBlock, DeArrow, RYD, local subscriptions & more"
 license = "MIT"
 
